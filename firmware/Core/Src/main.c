@@ -25,6 +25,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "sharp_lcd.h"
+#include "utils.h"
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -57,12 +60,6 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 
-volatile uint8_t btn1_pressed = 0;
-volatile uint8_t btn2_pressed = 0;
-uint8_t backlight_state = 0; //0 - wyłączone; 1 - włączone
-
-// Bufor ramki: 128 linii po 16 bajtów (128 pikseli)
-uint8_t disp_buffer[128][16];
 
 /* USER CODE END PV */
 
@@ -77,70 +74,6 @@ static void MX_ADC1_Init(void);
 static void MX_LPTIM1_Init(void);
 /* USER CODE BEGIN PFP */
 
-// Funkcja pomocnicza: Odwraca kolejność bitów w bajcie (wymóg adresowania ekranu Sharp)
-
-uint8_t Reverse_Byte(uint8_t b) {
-    b = (b & 0xF0) >> 4 | (b & 0x0F) << 4;
-    b = (b & 0xCC) >> 2 | (b & 0x33) << 2;
-    b = (b & 0xAA) >> 1 | (b & 0x55) << 1;
-    return b;
-}
-
-// Minimalistyczna czcionka 5x7 (Cyfry 0-9 i dwukropek)
-const uint8_t font5x7[11][5] = {
-    {0x3E, 0x51, 0x49, 0x45, 0x3E}, // 0
-    {0x00, 0x42, 0x7F, 0x40, 0x00}, // 1
-    {0x42, 0x61, 0x51, 0x49, 0x46}, // 2
-    {0x21, 0x41, 0x45, 0x4B, 0x31}, // 3
-    {0x18, 0x14, 0x12, 0x7F, 0x10}, // 4
-    {0x27, 0x45, 0x45, 0x45, 0x39}, // 5
-    {0x3C, 0x4A, 0x49, 0x49, 0x30}, // 6
-    {0x01, 0x71, 0x09, 0x05, 0x03}, // 7
-    {0x36, 0x49, 0x49, 0x49, 0x36}, // 8
-    {0x06, 0x49, 0x49, 0x29, 0x1E}, // 9
-    {0x00, 0x36, 0x36, 0x00, 0x00}  // : (indeks 10)
-};
-
-// Funkcja rysująca testowy wzór na ekranie (GENEROWANIE W LOCIE)
-void Sharp_Draw_Checkerboard(void) {
-    uint8_t cmd_update = 0x80; // Flaga M0 = 1 (Update Mode)
-    uint8_t dummy = 0x00;
-    
-    // 1. Podnosimy Chip Select
-    HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_SET);
-    
-    // 2. Wysyłamy komendę rozpoczęcia zapisu
-    HAL_SPI_Transmit(&hspi1, &cmd_update, 1, 100);
-    
-    // 3. Pętla przesyłająca dane dla każdej z 128 linii
-    for (uint8_t line = 1; line <= 128; line++) {
-        // Wysłanie odwróconego adresu linii
-        uint8_t addr = Reverse_Byte(line);
-        HAL_SPI_Transmit(&hspi1, &addr, 1, 100);
-        
-        // Przygotowanie 16 bajtów danych bezpośrednio przed wysłaniem
-        uint8_t line_data[16];
-        for (int i = 0; i < 16; i++) {
-            if ((line / 16) % 2 == 0) {
-                line_data[i] = 0x0F; 
-            } else {
-                line_data[i] = 0xF0; 
-            }
-        }
-        
-        // Wysłanie 16 bajtów na ekran
-        HAL_SPI_Transmit(&hspi1, line_data, 16, 100);
-        
-        // Wysłanie 1 bajtu "dummy" na koniec każdej linii
-        HAL_SPI_Transmit(&hspi1, &dummy, 1, 100);
-    }
-    
-    // 4. Wysłanie finałowego bajtu "dummy" zamykającego cały transfer
-    HAL_SPI_Transmit(&hspi1, &dummy, 1, 100);
-    
-    // 5. Opuszczenie Chip Select
-    HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_RESET);
-}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -184,199 +117,22 @@ int main(void)
   MX_ADC1_Init();
   MX_LPTIM1_Init();
   /* USER CODE BEGIN 2 */
-	HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
-  __HAL_TIM_MOE_ENABLE(&htim1);
-  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0);
 
-	// Adresy I2C przesunięte w lewo dla biblioteki HAL
-  const uint16_t LTR303_ADDR = 0x29 << 1;
-  const uint16_t RV3028_ADDR = 0x52 << 1;
+	HAL_GPIO_WritePin(GPIOB, DISP_EN_Pin, GPIO_PIN_RESET);
+	HAL_Delay(100);
+	SHARP_LCD_Init(&hspi1);
 
-	printf("\r\n--- Inicjalizacja czujników ---\r\n");
-	
-	HAL_Delay(105);
+	const uint8_t data[] = {0xC0, reverseByte(64), 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
+	HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_SET);
+	HAL_SPI_Transmit(&hspi1, data, sizeof(data), 100);
+	HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_RESET);
 
-	// Wybudzenie czujnika swiatla LTR-303 (Rejestr 0x80, wartosc 0x01 - Active mode)
-  uint8_t ltr_active_cmd = 0x01;
-  HAL_I2C_Mem_Write(&hi2c1, LTR303_ADDR, 0x80, 1, &ltr_active_cmd, 1, 100);
-
-	// Czekamy minimum 10ms az czujnik sie obudzi do trybu aktywnego
-  HAL_Delay(15);
-
-	/*/ --- JEDNORAZOWE PROGRAMOWANIE EEPROM RTC (64 Hz) ---
-  printf("Rozpoczynam programowanie EEPROM w RV-3028...\r\n");
-  fflush(stdout);
-
-  uint8_t eepw_reg = 0x27;   // Adres rejestru hasła EEPW
-  uint8_t eecmd_reg = 0x2B;  // Adres rejestru komend EECMD
-  uint8_t clkout_reg = 0x35; // Adres rejestru EEPROM Clkout
-  uint8_t val;
-
-  // 1. Wyłączenie ochrony zapisu EEPROM 
-  // Zgodnie ze specyfikacją należy wpisać 0x00, a następnie 0x11 do rejestru EEPW
-  val = 0x00;
-  HAL_I2C_Mem_Write(&hi2c1, RV3028_ADDR, eepw_reg, 1, &val, 1, 100);
-  val = 0x11;
-  HAL_I2C_Mem_Write(&hi2c1, RV3028_ADDR, eepw_reg, 1, &val, 1, 100);
-
-  // 2. Wpisanie naszej konfiguracji (0x83 = 64 Hz i włączone wyjście) do RAM (EEPROM Clkout)
-  val = 0x83;
-  HAL_I2C_Mem_Write(&hi2c1, RV3028_ADDR, clkout_reg, 1, &val, 1, 100);
-
-  // 3. Wysłanie komendy "Update EEPROM" (0x11 do rejestru EECMD)
-  val = 0x11;
-  HAL_I2C_Mem_Write(&hi2c1, RV3028_ADDR, eecmd_reg, 1, &val, 1, 100);
-
-  // 4. Oczekiwanie na zakończenie fizycznego zapisu do pamięci EEPROM
-  HAL_Delay(60); // Zapis może potrwać kilkadziesiąt milisekund
-
-  printf("EEPROM wypalony! Zegar zawsze wstanie z 64 Hz na CLKOUT.\r\n");
-  fflush(stdout);
-  // ------------------------------------------------------------*/
-
-	// Wstępna konfiguracja sterownika DRV2605L
-	const uint16_t DRV2605_ADDR = 0x5A << 1;
-
-	HAL_GPIO_WritePin(GPIOB, DRV_EN_Pin, GPIO_PIN_SET);
-  HAL_Delay(2);
-
-  uint8_t drv_mode = 0x00; // Internal trigger
-  HAL_I2C_Mem_Write(&hi2c1, DRV2605_ADDR, 0x01, 1, &drv_mode, 1, 100);
-
-  uint8_t drv_lib = 0x01;  // Biblioteka nr 1 (dla silników ERM)
-  HAL_I2C_Mem_Write(&hi2c1, DRV2605_ADDR, 0x03, 1, &drv_lib, 1, 100);
-
-  uint8_t end_seq = 0x00;  // Zakończenie sekwencji pod adresem 0x05
-  HAL_I2C_Mem_Write(&hi2c1, DRV2605_ADDR, 0x05, 1, &end_seq, 1, 100);
-
-	// --- TEST SPI: BME280 ---
-  // Odczyt z rejestru 0xD0. MSB (bit odczytu) = 1, wiec wysyłamy 0xD0.
-  uint8_t bme_tx[2] = {0xD0, 0x00}; 
-  uint8_t bme_rx[2] = {0};
-  
-  HAL_GPIO_WritePin(GPIOA, BME_CS_Pin, GPIO_PIN_RESET);
-  HAL_SPI_TransmitReceive(&hspi1, bme_tx, bme_rx, 2, 100);
-  HAL_GPIO_WritePin(GPIOA, BME_CS_Pin, GPIO_PIN_SET);
-  
-  uint8_t bme_id = bme_rx[1]; // BME280 zwraca dane w drugim bajcie
-
-  // --- TEST SPI: BMA400 ---
-  uint8_t bma_tx[3] = {0x80, 0x00, 0x00}; 
-  uint8_t bma_rx[3] = {0};
-
-  // 1. Twarde wymuszenie SPI (Zbocze narastające na CSB)
-  HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_RESET);
-  HAL_Delay(2);
-  HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_SET);
-  HAL_Delay(5);
-  
-  // 2. Ślepy odczyt (Pierwszy pakiet SPI po starcie jest ignorowany)
-  HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_RESET);
-  HAL_SPI_TransmitReceive(&hspi1, bma_tx, bma_rx, 3, 100);
-  HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_SET);
-  
-  HAL_Delay(2);
-
-  // 3. Właściwy odczyt ID (Adres + Dummy Byte + Data)
-  HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_RESET);
-  HAL_SPI_TransmitReceive(&hspi1, bma_tx, bma_rx, 3, 100);
-  HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_SET);
-  
-  uint8_t bma_id = bma_rx[2]; // Właściwe dane są w TRZECIM bajcie!
-  
-  printf("Test SPI - BME280 ID: 0x%02X (Oczekiwane 0x60)\r\n", bme_id);
-  printf("Test SPI - BMA400 ID: 0x%02X (Oczekiwane 0x90)\r\n", bma_id);
-
-	// --- PROSTY START EKRANU SHARP ---
-  printf("Inicjalizacja i czyszczenie ekranu Sharp...\r\n");
-  fflush(stdout);
-
-  HAL_GPIO_WritePin(GPIOB, DISP_EN_Pin, GPIO_PIN_SET);
-  HAL_Delay(2); // Stare, sprawdzone opóźnienie
-  
-  HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_SET);
-  
-  // Komenda "All Clear" - dokładnie 2 bajty
-  uint8_t clear_cmd[2] = {0x20, 0x00}; 
-  HAL_SPI_Transmit(&hspi1, clear_cmd, 2, 100);
-  
-  HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_RESET);
-
-  printf("Rysuje wzór testowy...\r\n");
-  fflush(stdout);
-  
-  // Rysujemy szachownicę tylko raz, na samym starcie
-  Sharp_Draw_Checkerboard();
-  /* USER CODE END 2 */
+	/* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-		
-		// --- OBSŁUGA PRZYCISKU 1 (Pojedyncze uderzenie) ---
-      if (btn1_pressed == 1) {
-          btn1_pressed = 0; // Opuszczamy flagę
-          printf("Przycisk 1 -> Strong Click!\r\n");
-					fflush(stdout);
-
-          uint8_t effect = 1; // Identyfikator 1: Strong Click 100%
-          HAL_I2C_Mem_Write(&hi2c1, DRV2605_ADDR, 0x04, 1, &effect, 1, 100); // Ładujemy efekt do sequencera
-          
-          uint8_t go = 0x01;
-          HAL_I2C_Mem_Write(&hi2c1, DRV2605_ADDR, 0x0C, 1, &go, 1, 100); // STRZAŁ!
-      }
-
-      // --- OBSŁUGA PRZYCISKU 2 (Podwójne uderzenie) ---
-      if (btn2_pressed == 1) {
-          btn2_pressed = 0; // Opuszczamy flagę
-          printf("Przycisk 2 -> światło!\r\n");
-					fflush(stdout);
-					backlight_state = !backlight_state;
-					
-					if (backlight_state) {
-              // Ustawienie PWM na np. 10% (Zakres to 0-999 z konfiguracji Twojego TIM1)
-              __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 100); 
-              printf("Swiatlo WLACZONE\r\n");
-          } else {
-              // Wyłączenie światła
-              __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0); 
-              printf("Swiatlo WYLACZONE\r\n");
-          }
-          fflush(stdout);
-      }
-
-			static uint32_t last_read = 0;
-      if (HAL_GetTick() - last_read > 1000) {
-          last_read = HAL_GetTick();
-
-          // 1. Odczyt LTR-303
-          uint8_t ltr_data[4] = {0};
-          HAL_I2C_Mem_Read(&hi2c1, LTR303_ADDR, 0x88, 1, ltr_data, 4, 100);
-          uint16_t ch1 = (ltr_data[1] << 8) | ltr_data[0];
-          uint16_t ch0 = (ltr_data[3] << 8) | ltr_data[2];
-          (void)ch1;
-          (void)ch0;
-
-          // 2. Odczyt BME280 
-          // Używamy bezpiecznej tablicy dla TX i RX
-          uint8_t bme_tx[9] = {0xF7, 0,0,0,0,0,0,0,0};
-          uint8_t bme_raw[9] = {0};
-          HAL_GPIO_WritePin(GPIOA, BME_CS_Pin, GPIO_PIN_RESET);
-          HAL_SPI_TransmitReceive(&hspi1, bme_tx, bme_raw, 9, 100);
-          HAL_GPIO_WritePin(GPIOA, BME_CS_Pin, GPIO_PIN_SET);
-
-          // 3. Odczyt BMA400 (POPRAWIONE)
-          uint8_t bma_tx[7] = {0x04 | 0x80, 0, 0, 0, 0, 0, 0}; 
-          uint8_t bma_rx[7] = {0}; 
-          HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_RESET);
-          HAL_SPI_TransmitReceive(&hspi1, bma_tx, bma_rx, 7, 100);
-          HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin, GPIO_PIN_SET);
-
-          // 4. Odczyt czasu z RV-3028 
-          uint8_t rtc_time[3] = {0};
-          HAL_I2C_Mem_Read(&hi2c1, RV3028_ADDR, 0x00, 1, rtc_time, 3, 100);
-      }
 		
     /* USER CODE END WHILE */
 
@@ -590,7 +346,7 @@ static void MX_SPI1_Init(void)
   hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi1.Init.NSS = SPI_NSS_SOFT;
-  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
   hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -759,10 +515,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, BMA_CS_Pin|BME_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, DRV_EN_Pin|LCD_CS_Pin, GPIO_PIN_RESET);
-
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(DISP_EN_GPIO_Port, DISP_EN_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, DRV_EN_Pin|DISP_EN_Pin|LCD_CS_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pins : PC14 PC15 */
   GPIO_InitStruct.Pin = GPIO_PIN_14|GPIO_PIN_15;
@@ -837,23 +590,6 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-void HAL_GPIO_EXTI_Falling_Callback(uint16_t GPIO_Pin)
-{
-    // Sprawdzamy, który guzik wywołał przerwanie i ustawiamy odpowiednią flagę
-    if (GPIO_Pin == SW1_INT_Pin) {
-        btn1_pressed = 1;
-    } 
-    else if (GPIO_Pin == SW2_INT_Pin) {
-        btn2_pressed = 1;
-    }
-}
-
-int _write(int file, char *ptr, int len) {
-    // Wysyłanie znaków przez USART1 (Twój pin PB6)
-    HAL_UART_Transmit(&huart1, (uint8_t*)ptr, len, HAL_MAX_DELAY);
-    return len;
-}
-
 /* USER CODE END 4 */
 
 /**
@@ -863,11 +599,7 @@ int _write(int file, char *ptr, int len) {
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
-  __disable_irq();
-  while (1)
-  {
-  }
+
   /* USER CODE END Error_Handler_Debug */
 }
 #ifdef USE_FULL_ASSERT
