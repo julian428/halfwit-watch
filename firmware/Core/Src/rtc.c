@@ -86,10 +86,10 @@ void RTC_SetAlarm(I2C_HandleTypeDef *hi2c, uint8_t hours, uint8_t minutes){
     decToBcd(hours) & ~(0xC0)
   };
 
-	RTC_ClearFlags(hi2c, 1 << 2); // Clear alarm interrupt flag
 	RTC_ClearRegister(hi2c, Control2, 1 << 3); // disable alarm interrupt events
 	RTC_SetRegister(hi2c, DateAlarm, 1 << 7); // disable weekday/date alarm
 	RTC_SetRegisters(hi2c, MinutesAlarm, (uint8_t*)alarm, sizeof(alarm));
+	RTC_ClearFlags(hi2c, 1 << 2); // Clear alarm interrupt flag
 	RTC_SetRegister(hi2c, Control2, 1 << 3); // enable alarm interrupt events
 }
 
