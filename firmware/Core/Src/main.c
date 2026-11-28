@@ -27,11 +27,21 @@
 
 #include "sharp_lcd.h"
 #include "utils.h"
+#include "rtc.h"
 
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+
+typedef enum {
+	CLK_INT = 1,
+	LTR_INT = 1 << 1,
+	SW1_INT = 1 << 2,
+	SW2_INT = 1 << 3,
+	BMA_INT1 = 1 << 4,
+	BMA_INT2 = 1 << 5
+} IRQType_t;
 
 /* USER CODE END PTD */
 
@@ -60,6 +70,8 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 
+volatile uint8_t irq_flags = 0;
+RTC_DateTypeDef date = {0};
 
 /* USER CODE END PV */
 
@@ -78,6 +90,28 @@ static void MX_LPTIM1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+static inline void debug(char* msg, uint8_t len){
+	HAL_UART_Transmit(&huart1, (uint8_t*)msg, len, HAL_MAX_DELAY);
+}
+
+void updateTime() {
+	RTC_ClearFlags(&hi2c1, 0x10); //0x10 will clear the UF flag
+	RTC_GetTime(&hi2c1, &date);
+
+	char msg[64];
+	int len = snprintf(
+		msg, sizeof(msg), "20%02d-%02d-%02d %02d:%02d:%02d\tweekday: %01d\r\nunix: %ld\r\n",
+		date.year, date.month, date.date, date.hour, date.min, date.sec, date.day, date.unix_time 
+	);
+	debug(msg, len);
+}
+
+void alarm() {
+	RTC_ClearFlags(&hi2c1, 0x0C); //0x0C will clear the AF and TF flags
+	char msg[] = "Alarm!\r\n";
+	debug(msg, sizeof(msg));
+}
 
 /* USER CODE END 0 */
 
@@ -118,25 +152,50 @@ int main(void)
   MX_LPTIM1_Init();
   /* USER CODE BEGIN 2 */
 
+  RTC_Init(&hi2c1);
+	char m0[] = "RTC initialized\r\n";
+	debug(m0, sizeof(m0));
+  
+  RTC_DateTypeDef set_date = {0, 13, 7, 4, 5, 27, 11, 4};
+  RTC_SetTime(&hi2c1, &set_date);
+  RTC_SetAlarm(&hi2c1, 4, 9);
+  RTC_SetTimer(&hi2c1, 1);
+
 	HAL_GPIO_WritePin(GPIOB, DISP_EN_Pin, GPIO_PIN_RESET);
 	HAL_Delay(100);
 	SHARP_LCD_Init(&hspi1);
+	char m1[] = "LCD initialized\r\n";
+	debug(m1, sizeof(m1));
 
 	const uint8_t data[] = {0xC0, reverseByte(64), 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
 	HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_SET);
 	HAL_SPI_Transmit(&hspi1, data, sizeof(data), 100);
 	HAL_GPIO_WritePin(GPIOB, LCD_CS_Pin, GPIO_PIN_RESET);
 
-	/* USER CODE END 2 */
+	char m2[] = "Finished initialization\r\n";
+	debug(m2, sizeof(m2));
+  /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+		if(irq_flags & CLK_INT){
+			__disable_irq();
+			irq_flags &= ~CLK_INT;
+			__enable_irq();
+
+			uint8_t rtc_flags = RTC_GetRegister(&hi2c1, Status);
+
+			if(rtc_flags & 0x10) updateTime();
+			if(rtc_flags & 0x0C) alarm(); // for alarm and timer interrupts
+		}
+
 		
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    __WFI();
   }
   /* USER CODE END 3 */
 }
@@ -346,7 +405,7 @@ static void MX_SPI1_Init(void)
   hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi1.Init.NSS = SPI_NSS_SOFT;
-  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;
   hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -554,11 +613,17 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : LTR_INT_Pin CLK_INT_Pin */
-  GPIO_InitStruct.Pin = LTR_INT_Pin|CLK_INT_Pin;
+  /*Configure GPIO pin : LTR_INT_Pin */
+  GPIO_InitStruct.Pin = LTR_INT_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  HAL_GPIO_Init(LTR_INT_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : CLK_INT_Pin */
+  GPIO_InitStruct.Pin = CLK_INT_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(CLK_INT_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : DRV_EN_Pin DISP_EN_Pin LCD_CS_Pin */
   GPIO_InitStruct.Pin = DRV_EN_Pin|DISP_EN_Pin|LCD_CS_Pin;
@@ -589,6 +654,34 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+void HAL_GPIO_EXTI_Falling_Callback(uint16_t GPIO_Pin){
+	switch(GPIO_Pin){
+		case CLK_INT_Pin:
+			irq_flags |= (uint8_t)CLK_INT;
+			break;
+		case LTR_INT_Pin:
+			irq_flags |= (uint8_t)LTR_INT;
+			break;
+		case SW1_INT_Pin:
+			irq_flags |= (uint8_t)SW1_INT;
+			break;
+		case SW2_INT_Pin:
+			irq_flags |= (uint8_t)SW2_INT;
+			break;
+	}
+}
+
+void HAL_GPIO_EXTI_Rising_Callback(uint16_t GPIO_Pin){
+	switch(GPIO_Pin){
+		case BMA_INT1_Pin:
+			irq_flags |= (uint8_t)BMA_INT1;
+			break;
+		case BMA_INT2_Pin:
+			irq_flags |= (uint8_t)BMA_INT2;
+			break;
+	}
+}
 
 /* USER CODE END 4 */
 
